@@ -1,0 +1,30 @@
+create table public.finance_transactions (
+ id uuid primary key default gen_random_uuid(), kind text not null check(kind in ('income','expense')), date date not null, category text not null check(length(category) between 1 and 100), party text not null check(length(trim(party)) between 1 and 200), amount bigint not null check(amount between 1 and 1000000000000), notes text not null default '' check(length(notes)<=1000), recorder text not null check(recorder in ('Coray','Bono','Asep','Aris','Faiz','Ali')), ledger text not null default 'band' check(ledger in ('band','merch')));
+create table public.finance_roles (user_id uuid primary key references auth.users(id) on delete cascade, role text not null check(role in ('viewer','admin')));
+create table public.finance_totals (ledger text primary key, income numeric not null default 0, expense numeric not null default 0);
+insert into public.finance_totals(ledger) values ('band'),('merch');
+alter table public.finance_transactions enable row level security;
+alter table public.finance_roles enable row level security;
+alter table public.finance_totals enable row level security;
+revoke all on public.finance_transactions,public.finance_roles,public.finance_totals from public,anon,authenticated;
+grant select on public.finance_roles,public.finance_totals to authenticated;
+grant select,insert,update,delete on public.finance_transactions to authenticated;
+create policy own_role on public.finance_roles for select to authenticated using(user_id=(select auth.uid()));
+create function public.finance_role() returns text language sql stable security invoker set search_path='' as $$select role from public.finance_roles where user_id=auth.uid()$$;
+create policy admin_transactions on public.finance_transactions for all to authenticated using((select public.finance_role())='admin') with check((select public.finance_role())='admin');
+create policy summary_roles on public.finance_totals for select to authenticated using((select public.finance_role()) in ('admin','viewer') and ledger='band');
+create schema if not exists finance_private;
+revoke all on schema finance_private from public,anon,authenticated;
+create function finance_private.update_totals() returns trigger language plpgsql security definer set search_path='' as $$begin
+if tg_op in ('DELETE','UPDATE') then update public.finance_totals set income=income-case when old.kind='income' then old.amount else 0 end,expense=expense-case when old.kind='expense' then old.amount else 0 end where ledger=old.ledger; end if;
+if tg_op in ('INSERT','UPDATE') then update public.finance_totals set income=income+case when new.kind='income' then new.amount else 0 end,expense=expense+case when new.kind='expense' then new.amount else 0 end where ledger=new.ledger; end if; return null; end$$;
+revoke all on function finance_private.update_totals() from public,anon,authenticated;
+create trigger finance_totals_update after insert or update or delete on public.finance_transactions for each row execute function finance_private.update_totals();
+create function public.finance_summary() returns jsonb language sql stable security invoker set search_path='' as $$select jsonb_build_object('income',income,'expense',expense) from public.finance_totals where ledger='band'$$;
+create function public.finance_list() returns jsonb language sql stable security invoker set search_path='' as $$select coalesce(jsonb_agg(to_jsonb(t) order by date desc,id),'[]'::jsonb) from public.finance_transactions t where ledger='band'$$;
+create function public.finance_save(p jsonb) returns uuid language plpgsql security invoker set search_path='' as $$declare v_id uuid; begin if public.finance_role() is distinct from 'admin' then raise exception 'Forbidden'; end if;
+if p->>'id' is null then insert into public.finance_transactions(kind,date,category,party,amount,notes,recorder) values(p->>'kind',(p->>'date')::date,p->>'category',p->>'party',(p->>'amount')::bigint,coalesce(p->>'notes',''),p->>'recorder') returning id into v_id;
+else update public.finance_transactions set kind=p->>'kind',date=(p->>'date')::date,category=p->>'category',party=p->>'party',amount=(p->>'amount')::bigint,notes=coalesce(p->>'notes',''),recorder=p->>'recorder' where id=(p->>'id')::uuid and ledger='band' returning id into v_id; end if; if v_id is null then raise exception 'Transaction not found'; end if; return v_id; end$$;
+create function public.finance_delete(p_id uuid) returns void language plpgsql security invoker set search_path='' as $$begin if public.finance_role() is distinct from 'admin' then raise exception 'Forbidden'; end if; delete from public.finance_transactions where id=p_id and ledger='band'; if not found then raise exception 'Transaction not found'; end if; end$$;
+revoke all on function public.finance_role(),public.finance_summary(),public.finance_list(),public.finance_save(jsonb),public.finance_delete(uuid) from public,anon;
+grant execute on function public.finance_role(),public.finance_summary(),public.finance_list(),public.finance_save(jsonb),public.finance_delete(uuid) to authenticated;
