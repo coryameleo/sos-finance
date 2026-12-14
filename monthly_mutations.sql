@@ -1,0 +1,20 @@
+alter table public.finance_transactions alter column amount type numeric(15,2);
+create table public.finance_mutations (id uuid primary key, ledger text not null, date date not null, kind text not null, category text not null, amount numeric(15,2) not null);
+alter table public.finance_mutations enable row level security;
+revoke all on public.finance_mutations from public,anon,authenticated;
+grant select on public.finance_mutations to authenticated;
+create policy finance_mutations_read on public.finance_mutations for select to authenticated using ((select public.finance_role()) in ('viewer','admin'));
+create function finance_private.sync_mutations() returns trigger language plpgsql security definer set search_path='' as $$begin
+if tg_op='DELETE' then delete from public.finance_mutations where id=old.id; return old; end if;
+insert into public.finance_mutations(id,ledger,date,kind,category,amount) values(new.id,new.ledger,new.date,new.kind,case when new.kind='income' then 'Pemasukan' else 'Pengeluaran' end,new.amount) on conflict(id) do update set ledger=excluded.ledger,date=excluded.date,kind=excluded.kind,category=excluded.category,amount=excluded.amount;return new;end$$;
+revoke all on function finance_private.sync_mutations() from public,anon,authenticated;
+create trigger finance_mutations_sync after insert or update or delete on public.finance_transactions for each row execute function finance_private.sync_mutations();
+insert into public.finance_mutations select id,ledger,date,kind,case when kind='income' then 'Pemasukan' else 'Pengeluaran' end,amount from public.finance_transactions;
+create function public.finance_statement() returns jsonb language sql stable security invoker set search_path='' as $$select coalesce(jsonb_agg(to_jsonb(t) order by date,id),'[]'::jsonb) from public.finance_mutations t$$;
+revoke all on function public.finance_statement() from public,anon;
+grant execute on function public.finance_statement() to authenticated;
+create or replace function public.finance_save(p jsonb) returns uuid language plpgsql security invoker set search_path='' as $$declare v_id uuid; begin if public.finance_role() is distinct from 'admin' then raise exception 'Forbidden'; end if;
+if p->>'id' is null then insert into public.finance_transactions(kind,date,category,party,amount,notes,recorder,ledger) values(p->>'kind',(p->>'date')::date,p->>'category',p->>'party',(p->>'amount')::numeric,coalesce(p->>'notes',''),p->>'recorder',coalesce(p->>'ledger','band')) returning id into v_id;
+else update public.finance_transactions set kind=p->>'kind',date=(p->>'date')::date,category=p->>'category',party=p->>'party',amount=(p->>'amount')::numeric,notes=coalesce(p->>'notes',''),recorder=p->>'recorder' where id=(p->>'id')::uuid returning id into v_id; end if; if v_id is null then raise exception 'Transaction not found'; end if; return v_id; end$$;
+create or replace function public.finance_list() returns jsonb language sql stable security invoker set search_path='' as $$select coalesce(jsonb_agg(to_jsonb(t) order by date,id),'[]'::jsonb) from public.finance_transactions t$$;
+create or replace function public.finance_delete(p_id uuid) returns void language plpgsql security invoker set search_path='' as $$begin if public.finance_role() is distinct from 'admin' then raise exception 'Forbidden'; end if; delete from public.finance_transactions where id=p_id; if not found then raise exception 'Transaction not found'; end if; end$$;
